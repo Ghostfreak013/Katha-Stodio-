@@ -12,24 +12,284 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Extract uploaded ZIP
+      - name: Prepare Android Project (from ZIP or HTML)
         run: |
-          ZIP_FILE=$(ls *.zip 2>/dev/null | head -n 1)
-          if [ -z "$ZIP_FILE" ]; then
-            echo "No .zip file found in repository root!"
-            exit 1
-          fi
-          echo "Extracting $ZIP_FILE..."
           rm -rf build_src
           mkdir -p build_src
-          unzip -o "$ZIP_FILE" -d build_src
-          PROJECT_DIR=$(dirname "$(find build_src -name 'settings.gradle' | head -n 1)")
-          if [ -z "$PROJECT_DIR" ] || [ "$PROJECT_DIR" = "." ]; then
-            echo "settings.gradle not found inside $ZIP_FILE"
+
+          ZIP_FILE=$(ls *.zip 2>/dev/null | head -n 1 || true)
+          if [ -n "$ZIP_FILE" ]; then
+            echo "Found ZIP: $ZIP_FILE — extracting..."
+            unzip -o "$ZIP_FILE" -d build_src
+            FOUND=$(find build_src -name 'settings.gradle' | head -n 1 || true)
+            if [ -n "$FOUND" ]; then
+              PROJECT_DIR=$(dirname "$FOUND")
+              echo "PROJECT_DIR=$PROJECT_DIR" >> $GITHUB_ENV
+              exit 0
+            fi
+          fi
+
+          # Fallback: wrap any uploaded .html file into a full Android project
+          HTML_FILE=$(ls katha_studio.html index.html *.html 2>/dev/null | head -n 1 || true)
+          if [ -z "$HTML_FILE" ]; then
+            HTML_FILE=$(find build_src -name '*.html' | head -n 1 || true)
+          fi
+          if [ -z "$HTML_FILE" ]; then
+            echo "Error: Upload katha-studio-github.zip or katha_studio.html to the repo root."
             exit 1
           fi
-          echo "PROJECT_DIR=$PROJECT_DIR" >> $GITHUB_ENV
-          echo "Found Gradle project in: $PROJECT_DIR"
+
+          echo "Building Android wrapper around: $HTML_FILE"
+          mkdir -p build_src/app/src/main/assets \
+                   build_src/app/src/main/java/com/kathastudio/app \
+                   build_src/app/src/main/res/drawable \
+                   build_src/app/src/main/res/mipmap-anydpi-v26 \
+                   build_src/app/src/main/res/values
+
+          cp "$HTML_FILE" build_src/app/src/main/assets/index.html
+
+          cat << 'EOF' > build_src/settings.gradle
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "KathaStudio"
+          include ':app'
+          EOF
+
+          cat << 'EOF' > build_src/build.gradle
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+              id 'org.jetbrains.kotlin.android' version '1.9.24' apply false
+          }
+          EOF
+
+          cat << 'EOF' > build_src/gradle.properties
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.enableJetifier=true
+          kotlin.code.style=official
+          EOF
+
+          cat << 'EOF' > build_src/app/build.gradle
+          plugins {
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
+          }
+          android {
+              namespace 'com.kathastudio.app'
+              compileSdk 34
+              defaultConfig {
+                  applicationId "com.kathastudio.app"
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0.0"
+              }
+              buildTypes {
+                  release {
+                      minifyEnabled false
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = '17'
+              }
+          }
+          dependencies {
+              implementation 'androidx.core:core-ktx:1.13.1'
+              implementation 'androidx.appcompat:appcompat:1.7.0'
+              implementation 'androidx.webkit:webkit:1.11.0'
+          }
+          EOF
+
+          cat << 'EOF' > build_src/app/src/main/AndroidManifest.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <application
+                  android:allowBackup="true"
+                  android:icon="@mipmap/ic_launcher"
+                  android:label="@string/app_name"
+                  android:roundIcon="@mipmap/ic_launcher"
+                  android:supportsRtl="true"
+                  android:theme="@style/Theme.KathaStudio"
+                  android:hardwareAccelerated="true">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat << 'EOF' > build_src/app/src/main/java/com/kathastudio/app/MainActivity.kt
+          package com.kathastudio.app
+
+          import android.annotation.SuppressLint
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Bundle
+          import android.speech.tts.TextToSpeech
+          import android.webkit.JavascriptInterface
+          import android.webkit.ValueCallback
+          import android.webkit.WebChromeClient
+          import android.webkit.WebSettings
+          import android.webkit.WebView
+          import android.webkit.WebViewClient
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+          import java.util.Locale
+
+          class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
+              private lateinit var webView: WebView
+              private var tts: TextToSpeech? = null
+              private var ttsReady = false
+              private var filePathCallback: ValueCallback<Array<Uri>>? = null
+
+              private val fileChooserLauncher = registerForActivityResult(
+                  ActivityResultContracts.StartActivityForResult()
+              ) { result ->
+                  val cb = filePathCallback ?: return@registerForActivityResult
+                  val uri = result.data?.data
+                  cb.onReceiveValue(if (result.resultCode == RESULT_OK && uri != null) arrayOf(uri) else null)
+                  filePathCallback = null
+              }
+
+              @SuppressLint("SetJavaScriptEnabled")
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  tts = TextToSpeech(this, this)
+                  webView = WebView(this)
+                  setContentView(webView)
+                  webView.settings.apply {
+                      javaScriptEnabled = true
+                      domStorageEnabled = true
+                      databaseEnabled = true
+                      allowFileAccess = true
+                      allowContentAccess = true
+                      mediaPlaybackRequiresUserGesture = false
+                      mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                      useWideViewPort = true
+                      loadWithOverviewMode = true
+                  }
+                  webView.addJavascriptInterface(AndroidTTSBridge(), "AndroidTTS")
+                  webView.webViewClient = WebViewClient()
+                  webView.webChromeClient = object : WebChromeClient() {
+                      override fun onShowFileChooser(
+                          webView: WebView?,
+                          filePathCallback: ValueCallback<Array<Uri>>?,
+                          fileChooserParams: FileChooserParams?
+                      ): Boolean {
+                          this@MainActivity.filePathCallback?.onReceiveValue(null)
+                          this@MainActivity.filePathCallback = filePathCallback
+                          val intent = fileChooserParams?.createIntent() ?: Intent(Intent.ACTION_GET_CONTENT).apply {
+                              addCategory(Intent.CATEGORY_OPENABLE)
+                              type = "application/json"
+                          }
+                          return try {
+                              fileChooserLauncher.launch(intent)
+                              true
+                          } catch (e: Exception) {
+                              this@MainActivity.filePathCallback = null
+                              false
+                          }
+                      }
+                  }
+                  webView.loadUrl("file:///android_asset/index.html")
+              }
+
+              override fun onInit(status: Int) {
+                  ttsReady = (status == TextToSpeech.SUCCESS)
+              }
+
+              inner class AndroidTTSBridge {
+                  @JavascriptInterface
+                  fun speak(text: String, langTag: String, rate: Float) {
+                      if (!ttsReady) return
+                      runOnUiThread {
+                          val locale = if (langTag.startsWith("hi", ignoreCase = true)) Locale("hi", "IN") else Locale.US
+                          tts?.language = locale
+                          tts?.setSpeechRate(rate.coerceIn(0.5f, 2.0f))
+                          tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "katha_line")
+                      }
+                  }
+
+                  @JavascriptInterface
+                  fun stop() {
+                      runOnUiThread { tts?.stop() }
+                  }
+              }
+
+              override fun onDestroy() {
+                  tts?.stop()
+                  tts?.shutdown()
+                  super.onDestroy()
+              }
+          }
+          EOF
+
+          cat << 'EOF' > build_src/app/src/main/res/values/strings.xml
+          <resources>
+              <string name="app_name">KathaStudio</string>
+          </resources>
+          EOF
+
+          cat << 'EOF' > build_src/app/src/main/res/values/colors.xml
+          <resources>
+              <color name="ic_launcher_background">#4F46E5</color>
+              <color name="bg_dark">#0B0F19</color>
+          </resources>
+          EOF
+
+          cat << 'EOF' > build_src/app/src/main/res/values/themes.xml
+          <resources>
+              <style name="Theme.KathaStudio" parent="Theme.AppCompat.NoActionBar">
+                  <item name="android:windowBackground">@color/bg_dark</item>
+                  <item name="android:statusBarColor">@color/bg_dark</item>
+              </style>
+          </resources>
+          EOF
+
+          cat << 'EOF' > build_src/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/ic_launcher_background" />
+              <foreground android:drawable="@drawable/ic_launcher_foreground" />
+          </adaptive-icon>
+          EOF
+
+          cat << 'EOF' > build_src/app/src/main/res/drawable/ic_launcher_foreground.xml
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path
+                  android:fillColor="#FFFFFF"
+                  android:pathData="M36,34 L76,54 L36,74 Z" />
+          </vector>
+          EOF
+
+          echo "PROJECT_DIR=build_src" >> $GITHUB_ENV
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
