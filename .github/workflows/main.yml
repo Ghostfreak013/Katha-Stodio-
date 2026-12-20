@@ -1,38 +1,19 @@
-name: Build KathaStudio Android APK
+name: Build & Release KathaStudio APK
 
 on:
   push:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Extract uploaded ZIP
-        run: |
-          rm -rf build_src
-          mkdir -p build_src
-          ZIP_FILE=$(ls *.zip 2>/dev/null | head -n 1 || true)
-          if [ -z "$ZIP_FILE" ]; then
-            echo "Error: Upload katha-studio-github.zip to the repository root."
-            exit 1
-          fi
-          echo "Extracting $ZIP_FILE..."
-          unzip -o "$ZIP_FILE" -d build_src
-          FOUND=$(find build_src -name 'settings.gradle' | head -n 1 || true)
-          if [ -z "$FOUND" ]; then
-            echo "Error: settings.gradle not found inside $ZIP_FILE"
-            exit 1
-          fi
-          PROJECT_DIR=$(dirname "$FOUND")
-          echo "PROJECT_DIR=$PROJECT_DIR" >> $GITHUB_ENV
-          echo "Found Gradle project in: $PROJECT_DIR"
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -45,17 +26,24 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Build Debug APK
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: gradle assembleDebug --stacktrace
-
-      - name: Rename APK for Release
+      - name: Extract App Version
+        id: version
         run: |
-          cp "${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk" "KathaStudio-v1.3.0-b${{ github.run_number }}.apk"
+          VER=$(grep -oP 'versionName\s+"\K[^"]+' app/build.gradle)
+          echo "version=${VER:-6.1.0}" >> $GITHUB_OUTPUT
 
-      - name: Publish APK to GitHub Releases
+      - name: Build Signed Updatable Release APK
+        run: gradle assembleRelease --stacktrace
+
+      - name: Rename Release APK
+        run: |
+          cp app/build/outputs/apk/release/app-release.apk "KathaStudio-v${{ steps.version.outputs.version }}.apk"
+
+      - name: Publish Updatable APK to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.3.0-b${{ github.run_number }}
-          name: KathaStudio 3D v1.3.0 (Build ${{ github.run_number }})
-          files: KathaStudio-v1.3.0-b${{ github.run_number }}.apk
+          tag_name: "v${{ steps.version.outputs.version }}"
+          name: "KathaStudio v${{ steps.version.outputs.version }}"
+          body: "Signed updatable KathaStudio Android APK (`com.kathastudio.app`) with custom 3D logo and in-app OTA updater. Install directly over previous signed versions without uninstalling."
+          files: "KathaStudio-v${{ steps.version.outputs.version }}.apk"
+          make_latest: true
