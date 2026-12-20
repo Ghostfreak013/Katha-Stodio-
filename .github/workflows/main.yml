@@ -26,24 +26,43 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Extract App Version
-        id: version
+      - name: Locate Project & Extract ZIP if Needed
+        id: locate
         run: |
-          VER=$(grep -oP 'versionName\s+"\K[^"]+' app/build.gradle)
-          echo "version=${VER:-6.1.0}" >> $GITHUB_OUTPUT
+          GRADLE_FILE=$(find . -maxdepth 4 -path "*/app/build.gradle" | head -n 1)
+          if [ -z "$GRADLE_FILE" ]; then
+            ZIP_FILE=$(find . -maxdepth 2 -name "*.zip" | head -n 1)
+            if [ -n "$ZIP_FILE" ]; then
+              echo "Unzipping $ZIP_FILE..."
+              unzip -o -q "$ZIP_FILE" -d ./extracted_project
+              GRADLE_FILE=$(find ./extracted_project -maxdepth 4 -path "*/app/build.gradle" | head -n 1)
+            fi
+          fi
+          if [ -z "$GRADLE_FILE" ]; then
+            echo "ERROR: Could not find app/build.gradle or project ZIP in repository!"
+            ls -la
+            exit 1
+          fi
+          PROJ_DIR=$(dirname "$(dirname "$GRADLE_FILE")")
+          VER=$(grep -oP 'versionName\s+"\K[^"]+' "$GRADLE_FILE" || echo "6.1.1")
+          echo "Found project in: $PROJ_DIR (version: $VER)"
+          echo "project_dir=$PROJ_DIR" >> $GITHUB_OUTPUT
+          echo "version=$VER" >> $GITHUB_OUTPUT
 
       - name: Build Signed Updatable Release APK
+        working-directory: ${{ steps.locate.outputs.project_dir }}
         run: gradle assembleRelease --stacktrace
 
       - name: Rename Release APK
         run: |
-          cp app/build/outputs/apk/release/app-release.apk "KathaStudio-v${{ steps.version.outputs.version }}.apk"
+          APK_PATH="${{ steps.locate.outputs.project_dir }}/app/build/outputs/apk/release/app-release.apk"
+          cp "$APK_PATH" "KathaStudio-v${{ steps.locate.outputs.version }}.apk"
 
       - name: Publish Updatable APK to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: "v${{ steps.version.outputs.version }}"
-          name: "KathaStudio v${{ steps.version.outputs.version }}"
+          tag_name: "v${{ steps.locate.outputs.version }}"
+          name: "KathaStudio v${{ steps.locate.outputs.version }}"
           body: "Signed updatable KathaStudio Android APK (`com.kathastudio.app`) with custom 3D logo and in-app OTA updater. Install directly over previous signed versions without uninstalling."
-          files: "KathaStudio-v${{ steps.version.outputs.version }}.apk"
+          files: "KathaStudio-v${{ steps.locate.outputs.version }}.apk"
           make_latest: true
